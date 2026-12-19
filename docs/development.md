@@ -110,7 +110,7 @@ Backend `internal/i18n/` preserves message IDs and parameters. Errors render at 
 
 ## Native systemd and manual releases
 
-Run `/srv/RawMark/start.sh` as root to check and compile the current workspace and activate `rawmark-dev.service`. `stop.sh` stops only this service; `status.sh` reports service and build state read-only. The unit runs as root without a dedicated account and calls `start.sh --systemd` and `stop.sh --systemd` without building or recursively calling systemctl. The default listener is `127.0.0.1:21001`.
+Run `/srv/RawMark/start.sh` as root to check and compile the current workspace and activate `rawmark-dev.service`. `stop.sh` stops only this service; `status.sh` reports service and build state read-only. The unit runs as root without a dedicated account and calls `start.sh --systemd` and `stop.sh --systemd` without building or recursively calling systemctl. The default listener is `127.0.0.1:15000`.
 
 Ignored `runtime/` contains immutable `builds/`, the active `current` symlink, `config/rawmark.env` (RAWMARK_DATA, RAWMARK_VAULT, RAWMARK_ADDR), persistent `data/`, and migration `backups/`. Scripts reuse the host Go, Node and pinned pnpm tools. Checks, compilation and synthetic-data smoke tests finish before activation. Failed activation restores the prior build and unit. Start and stop share `runtime/.deploy.lock`. Build metadata records the full SHA, dirty state and timestamps; uncommitted source is supported.
 

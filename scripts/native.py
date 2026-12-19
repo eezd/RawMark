@@ -98,11 +98,11 @@ def healthy(candidate):
             if pid == '0' or sha('/proc/'+pid+'/exe') != metadata['binary_sha256']:
                 time.sleep(1)
                 continue
-            with urllib.request.urlopen('http://127.0.0.1:21001/api/v1/health', timeout=3) as r:
+            with urllib.request.urlopen('http://127.0.0.1:15000/api/v1/health', timeout=3) as r:
                 if not json.load(r)['data']['ok']:
                     time.sleep(1)
                     continue
-            with urllib.request.urlopen('http://127.0.0.1:21001/', timeout=3) as r:
+            with urllib.request.urlopen('http://127.0.0.1:15000/', timeout=3) as r:
                 if ('content="'+metadata['frontend_build']+'"').encode() in r.read():
                     return
         except (OSError, ValueError, subprocess.CalledProcessError):

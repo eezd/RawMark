@@ -19,6 +19,31 @@ class NativeTests(unittest.TestCase):
         self.assertIn(f'ExecStop="{native.ROOT}/stop.sh" --systemd\n', unit)
         self.assertIn('\nProtectSystem=strict\n', unit)
 
+    def test_health_checks_use_native_port_15000(self):
+        import io
+        import json
+        from unittest.mock import call
+        with tempfile.TemporaryDirectory() as d:
+            candidate = Path(d)
+            metadata = {'binary_sha256': 'fixture-sha', 'frontend_build': 'fixture-build'}
+            (candidate / 'build.json').write_text(json.dumps(metadata))
+            with (patch.object(native, 'run', side_effect=['', '123']) as run,
+                  patch.object(native, 'sha', return_value='fixture-sha') as sha,
+                  patch.object(native.urllib.request, 'urlopen', side_effect=[
+                      io.BytesIO(b'{"data":{"ok":true}}'),
+                      io.BytesIO(b'<meta name="rawmark-version" content="fixture-build">'),
+                  ]) as urlopen):
+                native.healthy(candidate)
+            self.assertEqual(run.call_args_list, [
+                call('systemctl', 'is-active', '--quiet', native.UNIT),
+                call('systemctl', 'show', '-p', 'MainPID', '--value', native.UNIT),
+            ])
+            sha.assert_called_once_with('/proc/123/exe')
+            self.assertEqual(urlopen.call_args_list, [
+                call('http://127.0.0.1:15000/api/v1/health', timeout=3),
+                call('http://127.0.0.1:15000/', timeout=3),
+            ])
+
     def test_failed_build_never_activates_or_leaves_lock_held(self):
         import fcntl
         with tempfile.TemporaryDirectory() as d:

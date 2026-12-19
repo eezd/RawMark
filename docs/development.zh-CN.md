@@ -110,7 +110,7 @@ python3 scripts/prepare-maple-font.py /path/to/MapleMonoNormalNL-NF-CN.zip
 
 ## 本地 systemd 与手动发布
 
-以 root 运行 `/srv/RawMark/start.sh` 可编译当前工作区并更新 `rawmark-dev.service`；`stop.sh` 只停止服务，`status.sh` 只读显示服务及构建状态。unit 以 root 运行，无需专用账号，分别调用 `start.sh --systemd` 与 `stop.sh --systemd`，不重新编译或递归调用 systemctl。默认监听 `127.0.0.1:21001`。
+以 root 运行 `/srv/RawMark/start.sh` 可编译当前工作区并更新 `rawmark-dev.service`；`stop.sh` 只停止服务，`status.sh` 只读显示服务及构建状态。unit 以 root 运行，无需专用账号，分别调用 `start.sh --systemd` 与 `stop.sh --systemd`，不重新编译或递归调用 systemctl。默认监听 `127.0.0.1:15000`。
 
 `runtime/` 不入库：`builds/` 保存独立构建，`current` 指向活动产物，`config/rawmark.env` 配置 RAWMARK_DATA、RAWMARK_VAULT、RAWMARK_ADDR，`data/` 保存数据库、笔记和附件，`backups/` 保存迁移备份。脚本使用宿主 Go、Node 和锁定 pnpm，不安装全局工具链。候选检查、构建和合成数据冒烟通过后才切换服务；失败恢复旧产物和 unit。启停共用 `runtime/.deploy.lock`，构建记录包含完整 SHA、dirty 状态和时间。本地构建允许未提交源码。
 
