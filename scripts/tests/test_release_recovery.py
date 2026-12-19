@@ -1,4 +1,4 @@
-"""Exercise disposable Forgejo publication and precise failed-version cleanup."""
+"""Exercise disposable Gitea publication and precise failed-version cleanup."""
 
 import copy
 import hashlib
@@ -26,8 +26,12 @@ PLATFORMS = {'linux/amd64': 'sha256:' + 'c' * 64, 'linux/arm64': 'sha256:' + 'd'
 class FakeAPI:
     def __init__(self, registry):
         self.registry, self.tags, self.releases, self.blobs, self.writes = registry, {}, {}, {}, []
-        self.old_status = 'failure'
-        self.runs = {}
+        self.old_status = 'completed'
+        self.runs, self.logs = {}, {}
+        self.job = {'run_attempt': 1, 'head_sha': 'f'*40, 'head_branch': 'main',
+                    'status': 'completed', 'conclusion': 'failure',
+                    'steps': [{'name': 'Resolve source once', 'status': 'completed', 'conclusion': 'success',
+                               'started_at': '2026-11-21T00:00:10Z', 'completed_at': '2026-11-21T00:00:12Z'}]}
         self.attachments = {}
         self.next_attachment_id = 1
 
@@ -56,18 +60,24 @@ class FakeAPI:
         self.next_attachment_id += 1
         self.attachments[version][path.name] = {
             'id': identifier, 'uuid': f'00000000-0000-0000-0000-{identifier:012d}',
-            'name': path.name, 'size': len(raw), 'type': 'attachment', 'download_count': 0,
+            'name': path.name, 'size': len(raw), 'created_at': '2026-11-21T00:00:00Z', 'download_count': 0,
         }
 
-    def repo(self, path, method=None, data=None, missing=False):
+    def repo(self, path, method=None, data=None, missing=False, raw=False):
+        if path.endswith('/jobs'):
+            run_id = int(path.split('/')[3])
+            return {'total_count': 1, 'jobs': [{**copy.deepcopy(self.job), 'id': 20 + run_id, 'run_id': run_id}]}
+        if path.endswith('/logs') and raw:
+            return self.logs[int(path.split('/')[3]) - 20]
         if method:
             self.writes.append((method, path))
         if path.startswith('/actions/runs/'):
-            return {**self.runs[int(path.rsplit('/', 1)[1])], 'status': self.old_status}
+            return {'status': self.old_status, **copy.deepcopy(self.runs[int(path.rsplit('/', 1)[1])])}
         if path.startswith('/tags/'):
             return copy.deepcopy(self.tags.get(path.removeprefix('/tags/')))
         if path == '/tags':
-            self.tags[data['tag_name']] = {'name': data['tag_name'], 'commit': {'sha': data['target']}, 'message': data['message']}
+            self.tags[data['tag_name']] = {'name': data['tag_name'], 'id': '9' * 40,
+                                           'commit': {'sha': data['target']}, 'message': data['message']}
         elif path == '/releases':
             version = data['tag_name']
             value = {**data, 'id': len(self.releases) + 1, 'prerelease': False, 'published_at': '2026-11-21T00:00:00Z'}
@@ -130,7 +140,8 @@ class RecoveryTests(unittest.TestCase):
         metadata.update(schema=5, source_sha=record['source_sha'], source_branch=record['source_branch'],
                         previous_tag=record['previous_tag'], packages=[{'name': n, 'sha256': files[n]['sha256']}
                                                                     for n in manual.package_names(record['version'])],
-                        image={'ref': manual.FORGEJO_IMAGE + ':' + record['version'], 'digest': IMAGE_DIGEST, 'platforms': PLATFORMS})
+                        image={'ref': manual.GITEA_IMAGE + ':' + record['version'], 'digest': IMAGE_DIGEST, 'platforms': PLATFORMS,
+                               'architecture_tags': manual.architecture_tags(record['version'])})
         write_json(cache / 'build.json', metadata)
 
     def publish(self, branch='dev', sha=SHA, version=VERSION):
@@ -138,9 +149,11 @@ class RecoveryTests(unittest.TestCase):
                    'release_inputs': {'source_branch': branch, 'source_sha': ''}, 'source_branch_head': sha,
                    'control_sha': 'f' * 40, 'release_run_id': int(os.environ['CI_RUN_ID']),
                    'release_request_id': '12345678-1234-1234-1234-123456789012'}
-        self.api.runs.setdefault(context['release_run_id'], {'event': '', 'trigger_event': 'workflow_dispatch',
-                                'workflow_id': 'release.yml', 'commit_sha': context['control_sha'],
-                                'event_payload': json.dumps({'ref': 'refs/heads/main', 'inputs': context['release_inputs']})})
+        run_id = context['release_run_id']
+        self.api.runs.setdefault(run_id, {'id': run_id, 'repository': {'full_name': 'eezd/RawMark'},
+                                'event': 'workflow_dispatch', 'head_branch': 'main', 'run_attempt': 1,
+                                'path': 'release.yml@refs/heads/main', 'head_sha': context['control_sha'], 'conclusion': 'failure'})
+        self.api.logs.setdefault(run_id, b'2026-11-21T00:00:11.2345678Z RAWMARK_RESOLVED 1 ' + json.dumps(context).encode())
         with tempfile.TemporaryDirectory(dir=self.root) as directory, patch.object(manual, 'CONTEXT', context):
             manual.release_source(self.api, Path(directory), branch, sha, version)
 
@@ -153,9 +166,9 @@ class RecoveryTests(unittest.TestCase):
     def test_first_release_and_complete_cross_branch_reuse_have_zero_writes(self):
         self.publish()
         self.assertEqual(self.api.releases[VERSION]['body'], 'init')
-        self.assertEqual(self.image_copies, [(manual.FORGEJO_IMAGE + ':' + VERSION + '-amd64', 'amd64'),
-                                            (manual.FORGEJO_IMAGE + ':' + VERSION + '-arm64', 'arm64'),
-                                            (manual.FORGEJO_IMAGE + ':' + VERSION, None)])
+        self.assertEqual(self.image_copies, [(manual.GITEA_IMAGE + ':' + VERSION + '-amd64', 'amd64'),
+                                            (manual.GITEA_IMAGE + ':' + VERSION + '-arm64', 'arm64'),
+                                            (manual.GITEA_IMAGE + ':' + VERSION, None)])
         self.assertEqual(self.registry, manual.version_image_digests(VERSION, {'digest': IMAGE_DIGEST, 'platforms': PLATFORMS}))
         self.assertIn(COMPLETION, self.api.blobs[VERSION])
         self.api.writes.clear()
@@ -269,7 +282,7 @@ class RecoveryTests(unittest.TestCase):
             ('attachment id', lambda: self.api.attachments[VERSION]['build.json'].update(id=100)),
             ('attachment uuid', lambda: self.api.attachments[VERSION]['build.json'].update(uuid='different')),
             ('attachment size', lambda: self.api.attachments[VERSION]['build.json'].update(size=1)),
-            ('attachment type', lambda: self.api.attachments[VERSION]['build.json'].update(type='external')),
+            ('attachment creation', lambda: self.api.attachments[VERSION]['build.json'].update(created_at='changed')),
         ]
         for name, mutate in cases:
             with self.subTest(changed=name):
@@ -282,7 +295,9 @@ class RecoveryTests(unittest.TestCase):
                     self.build(cache, record)
                     mutate()
                 with patch.object(manual, 'build_originals', side_effect=replacement):
-                    with self.assertRaisesRegex(ValueError, 'Incomplete state changed during replacement build'):
+                    reason = ('Unknown incomplete release identity' if name == 'release target'
+                              else 'Incomplete state changed during replacement build')
+                    with self.assertRaisesRegex(ValueError, reason):
                         self.publish()
                 self.assertEqual(self.api.writes, [])
                 self.assertIn(VERSION, self.api.releases)
@@ -360,6 +375,14 @@ class RecoveryTests(unittest.TestCase):
             self.publish()
         self.assertEqual(self.api.writes, [])
 
+    def test_lightweight_tag_cannot_authorize_cleanup(self):
+        self.fail_after_upload()
+        self.api.tags[VERSION]['id'] = SHA
+        self.api.writes.clear()
+        with self.assertRaisesRegex(ValueError, 'Version collision'):
+            self.publish()
+        self.assertEqual(self.api.writes, [])
+
     def test_unknown_image_is_never_deleted(self):
         self.fail_after_upload()
         self.registry[VERSION] = 'sha256:' + 'e' * 64
@@ -397,13 +420,28 @@ class RecoveryTests(unittest.TestCase):
                 self.publish()
         self.assertEqual(self.api.writes, [])
 
-    def test_schema5_requires_exact_commit_sha_main_ref_and_normalized_web_inputs(self):
+    def test_resolver_evidence_must_match_attempt_step_and_inputs(self):
+        self.fail_after_upload()
+        log = self.api.logs[1]
+        self.api.writes.clear()
+        for changed in (b'', log + b'\n' + log, log.replace(b'00:00:11', b'00:00:15'),
+                        log.replace(b'RESOLVED 1', b'RESOLVED 2'), log.replace(b'"source_sha": ""', b'"source_sha": "bad"'),
+                        log.replace(b'12345678', b'22345678')):
+            self.api.logs[1] = changed
+            with self.subTest(log=changed), self.assertRaises(ValueError):
+                self.publish()
+        self.api.logs[1] = log
+        for change in ({'run_attempt': 2}, {'status': 'in_progress'}, {'steps': []}):
+            with patch.dict(self.api.job, change), self.assertRaises(ValueError):
+                self.publish()
+        self.assertEqual(self.api.writes, [])
+
+    def test_schema5_requires_exact_head_sha_and_workflow_identity(self):
         self.fail_after_upload()
         original = copy.deepcopy(self.api.runs[1])
-        cases = [dict(commit_sha='e' * 40, head_sha='f' * 40), dict(workflow_id='sync-github.yml'),
-                 dict(event_payload=json.dumps({'ref': 'refs/heads/dev', 'inputs': {'source_branch': 'dev', 'source_sha': ''}})),
-                 dict(event_payload=json.dumps({'ref': 'refs/heads/main', 'inputs': {'source_branch': 'dev', 'source_sha': SHA}})),
-                 dict(event_payload=json.dumps({'ref': 'refs/heads/main', 'inputs': {'source_branch': 'dev', 'source_sha': '', 'extra': 'x'}}))]
+        cases = [dict(head_sha='e' * 40), dict(path='sync-github.yml@refs/heads/main'), dict(head_branch='dev'),
+                 dict(event='push'), dict(id=42), dict(run_attempt=0), dict(conclusion=''),
+                 dict(repository={'full_name': 'other/RawMark'})]
         for changed in cases:
             self.api.runs[1] = {**original, **changed}
             self.api.writes.clear()
@@ -419,6 +457,8 @@ class RecoveryTests(unittest.TestCase):
         tag['message'] = json.dumps(record)
         build = json.loads(self.api.blobs[VERSION]['build.json'])
         build['schema'] = 4
+        del build['image']['architecture_tags']
+        self.api.runs[1] = {'id': 1, 'trigger_event': 'workflow_dispatch', 'workflow_id': 'release.yml', 'status': 'failure'}
         raw = json.dumps(build).encode()
         self.api.blobs[VERSION]['build.json'] = raw
         self.api.runs[1]['event_payload'] = json.dumps({'inputs': {'source_branch': 'dev', 'source_sha': SHA,
@@ -473,23 +513,23 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn('io.rawmark.ci.run=release-1-1', calls[0])
 
     def test_workflow_cleanup_uses_the_build_docker_configuration(self):
-        workflow = (manual.CONTROL / '.forgejo/workflows/release.yml').read_text()
+        workflow = (manual.CONTROL / '.gitea/workflows/release.yml').read_text()
         build, cleanup = workflow.split('      - name: Clean only this run\n')
         for step in (build.split('      - name: Build and publish fixed source once\n')[1], cleanup):
-            self.assertIn('DOCKER_CONFIG: ${{ runner.temp }}/rawmark-release-auth-${{ forgejo.run_id }}-${{ forgejo.run_attempt }}', step)
+            self.assertIn('DOCKER_CONFIG: ${{ runner.temp }}/rawmark-release-auth-${{ gitea.run_id }}-${{ gitea.run_attempt }}', step)
 
 
 class ImageCopyTests(unittest.TestCase):
     def test_named_children_and_index_only_publication_preserve_digests(self):
         calls = []
         source = 'oci-archive:/tmp/synthetic/image.oci'
-        image = manual.FORGEJO_IMAGE + ':' + VERSION
+        image = manual.GITEA_IMAGE + ':' + VERSION
         with patch.object(manual, 'AUTH') as auth, patch.object(manual, 'run', side_effect=lambda *args: calls.append(args)):
             auth.authfile = Path('/tmp/synthetic/auth.json')
             for arch in ('amd64', 'arm64'):
                 manual.copy_image(source, image + '-' + arch, architecture=arch)
             manual.copy_image(source, image)
-            manual.copy_image('docker://' + manual.FORGEJO_IMAGE + '@' + IMAGE_DIGEST, manual.FORGEJO_IMAGE + ':latest')
+            manual.copy_image('docker://' + manual.GITEA_IMAGE + '@' + IMAGE_DIGEST, manual.GITEA_IMAGE + ':latest')
         for index, arch in enumerate(('amd64', 'arm64')):
             self.assertEqual(calls[index], ('skopeo', '--override-os', 'linux', '--override-arch', arch, 'copy',
                                             '--preserve-digests', '--authfile', '/tmp/synthetic/auth.json',
@@ -498,8 +538,8 @@ class ImageCopyTests(unittest.TestCase):
             self.assertEqual(args[:6], ('skopeo', 'copy', '--multi-arch=index-only', '--preserve-digests',
                                        '--authfile', '/tmp/synthetic/auth.json'))
         self.assertEqual(calls[2][-2:], (source, 'docker://' + image))
-        self.assertEqual(calls[3][-2:], ('docker://' + manual.FORGEJO_IMAGE + '@' + IMAGE_DIGEST,
-                                       'docker://' + manual.FORGEJO_IMAGE + ':latest'))
+        self.assertEqual(calls[3][-2:], ('docker://' + manual.GITEA_IMAGE + '@' + IMAGE_DIGEST,
+                                       'docker://' + manual.GITEA_IMAGE + ':latest'))
 
 
 class GraphBaselineTests(unittest.TestCase):
@@ -521,14 +561,14 @@ class GraphBaselineTests(unittest.TestCase):
         return self.git('commit-tree', self.tree, *[value for parent in parents for value in ('-p', parent)], input=message + '\n')
 
     def record(self, version, sha, completed_at=1):
-        return {'complete': True, 'forgejo_only': True, 'source_branch': 'dev', 'source_sha': sha,
+        return {'complete': True, 'gitea_only': True, 'source_branch': 'dev', 'source_sha': sha,
                 'version': version, 'completed_at': completed_at}
 
     def test_legacy_completion_is_excluded(self):
         root = self.commit('verified baseline')
         tip = self.commit('legacy completion', root)
         legacy = self.record('legacy', tip, 2)
-        del legacy['forgejo_only']
+        del legacy['gitea_only']
         self.assertIsNone(manual.select_baseline([legacy], 'dev', tip))
         self.assertEqual(manual.select_baseline([legacy, self.record('new', root)], 'dev', tip)['version'], 'new')
 

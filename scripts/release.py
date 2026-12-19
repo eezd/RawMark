@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build receipts and publish exact RawMark artifacts to Forgejo."""
+"""Build receipts and publish exact RawMark artifacts to Gitea."""
 
 import sys
 import datetime
@@ -19,7 +19,7 @@ import zipfile
 
 
 REPOSITORY = 'eezd/RawMark'
-FORGEJO_IMAGE = 'git.134333.xyz/eezd/rawmark'
+GITEA_IMAGE = 'git.134333.xyz/eezd/rawmark'
 COMPLETION = 'release-complete.json'
 PLATFORMS = ('linux/amd64', 'linux/arm64', 'windows/amd64', 'windows/arm64', 'darwin/amd64', 'darwin/arm64')
 DOWNLOADS = Path('downloads')
@@ -181,10 +181,10 @@ class API:
     def __init__(self, root, token):
         require(token, f'Missing credential for {root}')
         self.root, self.token = root.rstrip('/'), token
-        self.headers = {'Authorization': 'token ' + token, 'User-Agent': 'RawMark Forgejo release'}
+        self.headers = {'Authorization': 'token ' + token, 'User-Agent': 'RawMark Gitea release'}
         self.opener = urllib.request.build_opener(SafeRedirect())
 
-    def request(self, path, data=None, method=None, *, missing=False, content_type=None):
+    def request(self, path, data=None, method=None, *, missing=False, content_type=None, raw=False):
         headers = self.headers.copy()
         if data is not None and not isinstance(data, bytes):
             data = json.dumps(data).encode()
@@ -199,6 +199,8 @@ class API:
             if missing and error.code == 404:
                 return None
             raise RuntimeError(f'{method or "GET"} {path}: HTTP {error.code}') from error
+        if raw:
+            return body
         return json.loads(body) if body else None
 
     def pages(self, path, *, missing=False):
@@ -218,14 +220,17 @@ class API:
         return self.repo('/releases/tags/' + version, missing=True)
 
     def assets(self, release):
-        return self.repo(f'/releases/{release["id"]}/assets')
+        current = self.repo(f'/releases/{release["id"]}')
+        require(current['id'] == release['id'] and current['tag_name'] == release['tag_name']
+                and isinstance(current['assets'], list), 'Unexpected Gitea release or attachments')
+        return current['assets']
 
     def download(self, asset):
         url = asset['browser_download_url']
         require(urllib.parse.urlsplit(url).netloc in {
             urllib.parse.urlsplit(self.root).netloc, 'git.134333.xyz',
-        }, 'Unexpected Forgejo release download host')
-        # Use the configured Forgejo origin, never forward credentials across hosts.
+        }, 'Unexpected Gitea release download host')
+        # Use the configured Gitea origin, never forward credentials across hosts.
         public = urllib.parse.urlsplit(url)
         url = self.root.removesuffix('/api/v1') + public.path + ('?' + public.query if public.query else '')
         request = urllib.request.Request(url, headers=self.headers)
@@ -256,8 +261,9 @@ class API:
                 f'Uploaded asset verification failed: {path.name}')
 
 
-def forgejo_client():
-    return API(os.environ['FORGEJO_API_URL'], os.environ['FORGEJO_RELEASE_TOKEN'])
+def gitea_client():
+    require(os.environ['GITEA_API_URL'] == 'https://git.134333.xyz/api/v1', 'Unexpected Gitea API origin')
+    return API(os.environ['GITEA_API_URL'], os.environ['GITEA_RELEASE_TOKEN'])
 
 
 def version_for(commit):
@@ -267,7 +273,7 @@ def version_for(commit):
 
 def registry_login():
     subprocess.run(['docker', 'login', 'git.134333.xyz', '--username', 'eezd', '--password-stdin'],
-                   input=os.environ['FORGEJO_RELEASE_TOKEN'], text=True, check=True)
+                   input=os.environ['GITEA_RELEASE_TOKEN'], text=True, check=True)
 
 
 def registry_digest(image, reference):

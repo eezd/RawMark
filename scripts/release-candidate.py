@@ -9,7 +9,8 @@ import tarfile
 import tempfile
 
 PLATFORMS = ('linux/amd64', 'linux/arm64', 'windows/amd64', 'windows/arm64', 'darwin/amd64', 'darwin/arm64')
-UPLOAD_LIMIT = 512 * 1024 * 1024
+ARTIFACT_MAX_BYTES = 512 * 1024 * 1024
+DEPENDENCIES = ('go.mod', 'go.sum', 'web/package.json', 'web/pnpm-lock.yaml', 'web/pnpm-workspace.yaml')
 TOTAL_LIMIT = 1024 * 1024 * 1024
 
 
@@ -115,7 +116,7 @@ def receive_artifacts(container, version, destination):
                 if member.isdir() and path.parts == ('downloads',):
                     continue
                 require(member.isfile() and len(path.parts) == 2 and path.parts[0] == 'downloads'
-                        and path.name in expected and path.name not in seen and 0 < member.size < UPLOAD_LIMIT,
+                        and path.name in expected and path.name not in seen and 0 < member.size <= ARTIFACT_MAX_BYTES,
                         'Unexpected candidate artifact: '+member.name)
                 total += member.size
                 require(total <= TOTAL_LIMIT, 'Candidate artifact total exceeds limit')
@@ -141,16 +142,19 @@ def build_packages(source, control, commit, control_sha, version, destination):
         export_tree(control, control_sha, temporary/'control.tar', candidate=False)
         context = temporary/'context'
         context.mkdir()
-        # The build context contains only a trusted Dockerfile, never the Runner workspace.
+        # Only trusted dependency manifests enter the networked preparation stage.
         with tarfile.open(temporary/'control.tar') as tree:
-            dockerfile = tree.getmember('deploy/Dockerfile.release-candidate')
-            require(dockerfile.isfile(), 'Candidate Dockerfile must be a regular trusted file')
-            (context/'Dockerfile').write_bytes(tree.extractfile(dockerfile).read())
+            for name in ('deploy/Dockerfile.release-candidate', *DEPENDENCIES):
+                member = tree.getmember(name)
+                require(member.isfile(), 'Invalid trusted build input: '+name)
+                path = context/('Dockerfile' if name.startswith('deploy/') else name)
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(tree.extractfile(member).read())
         builder = ensure_builder()
         run('docker', 'buildx', 'build', '--builder', builder, '--load', '--tag', names['tools'],
             '--label', LABEL+'='+identity(), str(context))
         command = ['docker', 'create', '--name', names['container'], '--label', LABEL+'='+identity(),
-                   '--user', '10001:10001', '--cap-drop=ALL', '--security-opt=no-new-privileges',
+                   '--network=none', '--user', '10001:10001', '--cap-drop=ALL', '--security-opt=no-new-privileges',
                    '--workdir', '/work', '--env', 'HOME=/home/candidate', '--env', 'TMPDIR=/tmp',
                    '--env', 'RAWMARK_BUILD_SHA='+commit, '--env', 'RAWMARK_BUILD_VERSION='+version,
                    '--env', 'CI_RUN_ID='+os.environ['CI_RUN_ID'],

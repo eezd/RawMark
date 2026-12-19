@@ -9,9 +9,6 @@ import unittest
 from unittest.mock import Mock, patch
 
 source = (Path(__file__).parents[1]/'release-candidate.py').read_text()
-for key, value in {'@@PROJECT_NAME@@': 'Example', '@@RESOURCE_LABEL@@': 'io.rawmark.ci.run',
-                   '@@RESOURCE_PREFIX@@': 'rawmark'}.items():
-    source = source.replace(key, value)
 candidate = type(os)('rendered_candidate')
 candidate.__file__ = str(Path(__file__).parents[1]/'release-candidate.py')
 exec(compile(source, candidate.__file__, 'exec'), candidate.__dict__)
@@ -31,10 +28,10 @@ class CandidateTests(unittest.TestCase):
                 run.assert_not_called()
 
     def test_workflow_always_cleans_private_paths_even_when_resource_cleanup_fails(self):
-        workflow = (Path(__file__).parents[2]/'.forgejo/workflows/release.yml').read_text().replace('@@RESOURCE_PREFIX@@', 'rawmark')
+        workflow = (Path(__file__).parents[2]/'.gitea/workflows/release.yml').read_text()
         step = workflow.split('- name: Clean only this run', 1)[1]
         self.assertIn('if: always()', step)
-        self.assertIn('CI_RUN_ATTEMPT: ${{ forgejo.run_attempt }}', step)
+        self.assertIn('CI_RUN_ATTEMPT: ${{ gitea.run_attempt }}', step)
         script = step.split('run: |\n', 1)[1]
         import textwrap
         with tempfile.TemporaryDirectory() as directory:
@@ -45,7 +42,7 @@ class CandidateTests(unittest.TestCase):
             auth = root/'auth'; auth.mkdir()
             context = root/'rawmark-release-123-2.json'; context.write_text('synthetic')
             neighbor = root/'other-attempt'; neighbor.mkdir()
-            script = textwrap.dedent(script).replace('${{ runner.temp }}', directory).replace('${{ forgejo.run_id }}', '123').replace('${{ forgejo.run_attempt }}', '2')
+            script = textwrap.dedent(script).replace('${{ runner.temp }}', directory).replace('${{ gitea.run_id }}', '123').replace('${{ gitea.run_attempt }}', '2')
             result = subprocess.run(['bash', '-c', script], env={'PATH': directory+':'+os.defpath,
                                     'HOME': directory, 'DOCKER_CONFIG': str(auth), 'CALLS': str(root/'calls')})
             self.assertEqual(result.returncode, 7)
@@ -119,11 +116,12 @@ class CandidateTests(unittest.TestCase):
         def export(repo, sha, destination, **kwargs):
             with tarfile.open(destination, 'w') as tree:
                 content = b'FROM synthetic-tools\n'
-                member = tarfile.TarInfo('deploy/Dockerfile.release-candidate')
-                member.size = len(content)
-                tree.addfile(member, io.BytesIO(content))
+                for name in ('deploy/Dockerfile.release-candidate', *candidate.DEPENDENCIES):
+                    member = tarfile.TarInfo(name)
+                    member.size = len(content)
+                    tree.addfile(member, io.BytesIO(content))
         with tempfile.TemporaryDirectory() as directory, \
-             patch.dict(os.environ, {'FORGEJO_RELEASE_TOKEN': 'synthetic-token', 'DOCKER_CONFIG': '/private-auth',
+             patch.dict(os.environ, {'GITEA_RELEASE_TOKEN': 'synthetic-token', 'DOCKER_CONFIG': '/private-auth',
                                      'DOCKER_CERT_PATH': '/private-certificates', 'HOME': '/private-home'}), \
              patch.object(candidate, 'export_tree', side_effect=export), \
              patch.object(candidate, 'ensure_builder', return_value='owned-builder'), \
@@ -132,6 +130,7 @@ class CandidateTests(unittest.TestCase):
             candidate.build_packages('/source', '/control', 'a'*40, 'b'*40, '20261121-aaaaaaaa', Path(directory))
         create = run.call_args_list[-1].args
         self.assertEqual(create[:2], ('docker', 'create'))
+        self.assertIn('--network=none', create)
         self.assertIn('--cap-drop=ALL', create)
         self.assertIn('--security-opt=no-new-privileges', create)
         for forbidden in ('--privileged', '--pid', '--mount', '-v', '--volume', '--env-file', 'synthetic-token',
@@ -153,18 +152,18 @@ class CandidateTests(unittest.TestCase):
                     if corruption == 'extra':names += ['unexpected']
                     for name in names:
                         item = tarfile.TarInfo('downloads/'+name)
-                        item.size = 1
+                        item.size = 2 if corruption == 'oversize' else 1
                         if name == 'build.json' and corruption == 'symlink':
                             item.type = tarfile.SYMTYPE
                             item.linkname = '/private-auth/config.json'
                             item.size = 0
-                        tree.addfile(item, io.BytesIO(b'x') if item.isfile() else None)
+                        tree.addfile(item, io.BytesIO(b'x' * item.size) if item.isfile() else None)
                 raw.seek(0)
                 process = Mock(stdout=raw)
                 process.wait.return_value = 0
                 process.poll.return_value = 0
                 with patch.object(candidate.subprocess, 'Popen', return_value=process), \
-                     patch.object(candidate, 'UPLOAD_LIMIT', 1 if corruption == 'oversize' else 90_000_000):
+                     patch.object(candidate, 'ARTIFACT_MAX_BYTES', 1):
                     if corruption is None:
                         candidate.receive_artifacts('owned', version, Path(directory))
                         self.assertEqual({p.name for p in Path(directory).iterdir()}, expected)

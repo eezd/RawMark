@@ -21,30 +21,11 @@ import urllib.parse
 
 
 ASSET = Path(__file__).parents[1] / 'sync-github.py'
-REPLACEMENTS = {
-    '@@FORGEJO_API_URL@@': 'https://git.134333.xyz/api/v1', '@@FORGEJO_OWNER@@': 'eezd',
-    '@@REPOSITORY@@': 'RawMark', '@@FORGEJO_GIT_URL@@': 'https://git.134333.xyz/eezd/RawMark.git',
-    '@@FORGEJO_IMAGE@@': 'git.134333.xyz/eezd/rawmark', '@@GITHUB_OWNER@@': 'eezd',
-    '@@GITHUB_REPOSITORY@@': 'RawMark', '@@GITHUB_GIT_URL@@': 'https://github.com/eezd/RawMark.git',
-    '@@GITHUB_PRIVATE@@': 'false', '@@SYNC_BRANCHES_JSON@@': '["main", "dev"]',
-    '@@USE_LFS@@': 'false', '@@RESOURCE_PREFIX@@': 'rawmark',
-    '@@PROJECT_NAME@@': 'RawMark', '@@DELIVERY_GROUP@@': 'rawmark-delivery',
-    '@@RESOURCE_LABEL@@': 'io.rawmark.ci.run', '@@INSTALL_RELEASE_TOOLS@@': 'true',
-    '@@RELEASE_COMMAND@@': 'python3 scripts/manual-release.py',
-}
-
-
-def render(source):
-    for key, value in REPLACEMENTS.items():
-        source = source.replace(key, value)
-    if re.search(r'@@[A-Z_]+@@', source):
-        raise ValueError('Unrendered template')
-    return source
 
 
 def load_controller():
     module = type(os)('rendered_sync')
-    exec(compile(render(ASSET.read_text()), str(ASSET), 'exec'), module.__dict__)
+    exec(compile(ASSET.read_text(), str(ASSET), 'exec'), module.__dict__)
     return module
 
 
@@ -52,7 +33,7 @@ SRC_PATH = '/api/v1/repos/owner/project'
 DST_PATH = '/repos/owner/project'
 SOURCE_IMAGE = 'git.134333.xyz/owner/project'
 TARGET_IMAGE = 'ghcr.io/owner/project'
-TOKENS = {'FORGEJO_TOKEN': 'fixture-forgejo-token', 'GITHUB_TOKEN': 'fixture-github-token'}
+TOKENS = {'GITEA_TOKEN': 'fixture-gitea-token', 'GITHUB_TOKEN': 'fixture-github-token'}
 
 
 def sha256(data):
@@ -78,18 +59,18 @@ class CredentialTests(unittest.TestCase):
         self.home.mkdir()
         self.auth = self.root / 'rawmark-sync-42-2'
         environment = patch.dict(os.environ, {
-            'HOME': str(self.home), **TOKENS, 'CONTROL_REF': 'refs/heads/main',
+            'HOME': str(self.home), **TOKENS, 'CONTROL_REF': 'refs/heads/main', 'CONTROL_SHA': 'a' * 40,
             'CI_RUN_ID': '42', 'CI_RUN_ATTEMPT': '2', 'RUNNER_TEMP': str(self.root),
             'CI_AUTH_DIR': str(self.auth),
         }, clear=True)
         environment.start()
         self.addCleanup(environment.stop)
         self.cli = self.root/'sync-github.py'
-        self.cli.write_text(render(ASSET.read_text()))
+        self.cli.write_text(ASSET.read_text())
         self.module = load_controller()
         self.api = Mock()
         self.api.return_value.json.return_value = {'login': 'eezd'}
-        self.run_sync = Mock(return_value=([], None))
+        self.run_sync = Mock()
         self.output = io.StringIO()
         self.patches = contextlib.ExitStack()
         self.addCleanup(self.patches.close)
@@ -110,7 +91,7 @@ class CredentialTests(unittest.TestCase):
         self.assertFalse(self.auth.exists())
 
     def test_missing_or_empty_secret_never_reads_home_or_calls_api(self):
-        for service, variable in (('forgejo', 'FORGEJO_TOKEN'), ('github', 'GITHUB_TOKEN')):
+        for service, variable in (('gitea', 'GITEA_TOKEN'), ('github', 'GITHUB_TOKEN')):
             path = self.home / '.config' / service / 'token'
             path.parent.mkdir(parents=True)
             path.write_text('must-not-use-home-token')
@@ -127,6 +108,7 @@ class CredentialTests(unittest.TestCase):
     def test_untrusted_ref_or_invalid_run_rejected_before_api_or_writes(self):
         for key, values in (
                 ('CONTROL_REF', ('', 'refs/heads/dev', 'refs/tags/main')),
+                ('CONTROL_SHA', ('', 'main', 'f' * 39)),
                 ('CI_RUN_ID', ('', '0', '-1', '1.5', '01', '1/../../x')),
                 ('CI_RUN_ATTEMPT', ('', '0', '-1', 'abc'))):
             for value in values:
@@ -155,15 +137,15 @@ class CredentialTests(unittest.TestCase):
             self.invoke()
         self.assertTrue(sentinel.exists())
 
-    def test_default_attempt_is_one(self):
+    def test_missing_attempt_cannot_reuse_another_auth_directory(self):
         with patch.dict(os.environ):
             os.environ.pop('CI_RUN_ATTEMPT')
             os.environ['CI_AUTH_DIR'] = str(self.root / 'rawmark-sync-42-1')
-            self.assertEqual(self.module.ci_auth_directory(), self.root / 'rawmark-sync-42-1')
+            self.assert_preflight_rejected('attempt')
 
     def test_invalid_configuration_precedes_api_and_files(self):
         for key, value in (('GITHUB_GIT', 'git@github.com:eezd/RawMark.git'),
-                           ('FORGEJO_GIT', 'https://other.test/eezd/RawMark.git'),
+                           ('GITEA_GIT', 'https://other.test/eezd/RawMark.git'),
                            ('GITHUB_GIT', 'https://github.com/eezd/RawMark.git?token=secret'),
                            ('BRANCHES_JSON', '["dev"]'), ('USE_LFS', 'maybe')):
             with self.subTest(key=key), patch.object(self.module, key, value):
@@ -179,10 +161,10 @@ class CredentialTests(unittest.TestCase):
             self.assertFalse(self.auth.exists())
 
     def test_configured_owner_is_not_hardcoded(self):
-        self.module.FORGEJO_OWNER = self.module.GITHUB_OWNER = 'another'
-        self.module.FORGEJO_GIT = 'https://git.134333.xyz/another/RawMark.git'
+        self.module.GITEA_OWNER = self.module.GITHUB_OWNER = 'another'
+        self.module.GITEA_GIT = 'https://git.134333.xyz/another/RawMark.git'
         self.module.GITHUB_GIT = 'https://github.com/another/RawMark.git'
-        self.module.FORGEJO_IMAGE = 'git.134333.xyz/another/rawmark'
+        self.module.GITEA_IMAGE = 'git.134333.xyz/another/rawmark'
         self.api.return_value.json.return_value = {'login': 'another'}
         with patch.object(self.module, 'Runtime'):
             self.invoke()
@@ -209,16 +191,15 @@ class CredentialTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE((self.auth / 'registry.json').stat().st_mode), 0o600)
             for name in ('source.credentials', 'destination.credentials', 'gitconfig'):
                 self.assertEqual(stat.S_IMODE((self.auth / name).stat().st_mode), 0o600)
-            return [], None
 
         self.run_sync.side_effect = syncing
         with patch('subprocess.run', side_effect=subprocess_run):
             self.invoke()
         self.assertEqual([call[0][-1] for call in calls], ['git.134333.xyz', 'ghcr.io'])
         self.assertEqual([call[1]['input'] for call in calls],
-                         [(TOKENS['FORGEJO_TOKEN'] + '\n').encode(), (TOKENS['GITHUB_TOKEN'] + '\n').encode()])
+                         [(TOKENS['GITEA_TOKEN'] + '\n').encode(), (TOKENS['GITHUB_TOKEN'] + '\n').encode()])
         self.assertEqual([c.args for c in self.api.return_value.json.call_args_list],
-                         [('/user', '核对 Forgejo 身份'), ('/user', '核对 GitHub 身份')])
+                         [('/user', '核对 Gitea 身份'), ('/user', '核对 GitHub 身份')])
         self.run_sync.assert_called_once()
         self.assertFalse(self.auth.exists())
 
@@ -240,7 +221,7 @@ class CredentialTests(unittest.TestCase):
     def test_git_credentials_exact_urls_no_host_helper_or_config(self):
         self.auth.mkdir(mode=0o700)
         runtime = self.module.Runtime(self.auth)
-        runtime.configure_git('eezd', 'eezd', TOKENS['FORGEJO_TOKEN'], TOKENS['GITHUB_TOKEN'])
+        runtime.configure_git('eezd', 'eezd', TOKENS['GITEA_TOKEN'], TOKENS['GITHUB_TOKEN'])
         # 如果继承宿主配置，任意 URL 都会取得此伪凭据，且 hooks 设置也会改变。
         (self.home / '.gitconfig').write_text(
             '[credential]\n helper = !echo username=host; echo password=host-secret\n'
@@ -248,7 +229,7 @@ class CredentialTests(unittest.TestCase):
         with patch.dict(os.environ, {'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'credential.helper',
                                      'GIT_CONFIG_VALUE_0': '!echo password=inherited-secret',
                                      'GIT_ASKPASS': '/must-not-run', 'REGISTRY_AUTH_FILE': '/host/auth.json'}):
-            for url, token in ((self.module.FORGEJO_GIT, TOKENS['FORGEJO_TOKEN']),
+            for url, token in ((self.module.GITEA_GIT, TOKENS['GITEA_TOKEN']),
                                (self.module.GITHUB_GIT, TOKENS['GITHUB_TOKEN'])):
                 result = runtime.run(['git', 'credential', 'fill'], '读取测试凭据',
                                      input=f'url={url}\n\n'.encode())
@@ -264,7 +245,7 @@ class CredentialTests(unittest.TestCase):
 
     def test_runtime_never_inherits_tokens_home_or_git_environment(self):
         runtime = self.module.Runtime(self.auth)
-        with patch.dict(os.environ, {'FORGEJO_RELEASE_TOKEN': 'another-secret', 'GIT_DIR': '/host/repo',
+        with patch.dict(os.environ, {'GITEA_RELEASE_TOKEN': 'another-secret', 'GIT_DIR': '/host/repo',
                                      'GIT_CONFIG_PARAMETERS': "'credential.helper=host'"}), \
                 patch('subprocess.run', return_value=SimpleNamespace(returncode=1)) as proc:
             with self.assertRaisesRegex(RuntimeError, '退出码 1') as error:
@@ -273,7 +254,7 @@ class CredentialTests(unittest.TestCase):
             self.assertEqual(proc.call_args.kwargs['cwd'], self.auth)
             self.assertEqual(environment['HOME'], str(self.auth))
             self.assertEqual(environment['GIT_CONFIG_GLOBAL'], str(runtime.config))
-            for key in ('FORGEJO_TOKEN', 'GITHUB_TOKEN', 'FORGEJO_RELEASE_TOKEN', 'GIT_DIR',
+            for key in ('GITEA_TOKEN', 'GITHUB_TOKEN', 'GITEA_RELEASE_TOKEN', 'GIT_DIR',
                         'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS'):
                 self.assertNotIn(key, environment)
             for token in TOKENS.values():
@@ -327,20 +308,20 @@ class SyncTests(unittest.TestCase):
         self.git('-c', 'push.followTags=false', 'push', self.source, '--all')
         self.git('push', self.source, '--tags')
         self.cli = self.root/'sync-github.py'
-        self.cli.write_text(render(ASSET.read_text()))
+        self.cli.write_text(ASSET.read_text())
         self.module = load_controller()
         self.scope = self.module.__dict__
-        self.scope.update(FORGEJO_API='https://git.134333.xyz/api/v1', FORGEJO_OWNER='owner', FORGEJO_REPO='project',
-                          FORGEJO_GIT=str(self.source), FORGEJO_IMAGE=SOURCE_IMAGE, GITHUB_OWNER='owner',
+        self.scope.update(GITEA_API='https://git.134333.xyz/api/v1', GITEA_OWNER='owner', GITEA_REPO='project',
+                          GITEA_GIT=str(self.source), GITEA_IMAGE=SOURCE_IMAGE, GITHUB_OWNER='owner',
                           GITHUB_REPO='project', GITHUB_GIT=str(self.target), GITHUB_PRIVATE='false',
-                          FORGEJO_DOWNLOAD_HOSTS=('objects.test',), BRANCHES=['main', 'dev'], USE_LFS='false')
+                          GITEA_DOWNLOAD_HOSTS=('objects.test',), BRANCHES=['main', 'dev'], USE_LFS='false')
         (self.root / 'private-auth').mkdir(mode=0o700)
         self.original_run = self.scope['Runtime'](self.root / 'private-auth').run
         self.scope['run'] = self.run_tool
         self.patch_context.enter_context(patch('urllib.request.build_opener', return_value=self))
         which = self.scope['shutil'].which
         self.patch_context.enter_context(patch('shutil.which', side_effect=lambda p: p if p in ('skopeo', 'git-lfs') else which(p)))
-        self.source_api = self.scope['API']('https://git.134333.xyz' + SRC_PATH, 'token ' + TOKENS['FORGEJO_TOKEN'],
+        self.source_api = self.scope['API']('https://git.134333.xyz' + SRC_PATH, 'token ' + TOKENS['GITEA_TOKEN'],
                                             ('objects.test',))
         self.target_api = self.scope['API']('https://api.github.com' + DST_PATH, 'Bearer ' + TOKENS['GITHUB_TOKEN'])
 
@@ -372,7 +353,7 @@ class SyncTests(unittest.TestCase):
             self.manifests[SOURCE_IMAGE + '@' + digest(raw)] = raw
         top = json.dumps({'schemaVersion': 2, 'manifests': manifests}).encode()
         self.manifests[SOURCE_IMAGE + ':' + tag] = self.manifests[SOURCE_IMAGE + '@' + digest(top)] = top
-        build = json.dumps({'version': tag, 'source_branch': branch, 'source_sha': sha, 'previous_tag': None,
+        build = json.dumps({'schema': 4, 'version': tag, 'source_branch': branch, 'source_sha': sha, 'previous_tag': None,
                             'packages': [{'name': name, 'sha256': sha256(body)} for name, body in packages.items()],
                             'image': {'ref': SOURCE_IMAGE + ':' + tag, 'digest': digest(top),
                                       'platforms': platforms}}).encode()
@@ -426,7 +407,7 @@ class SyncTests(unittest.TestCase):
         path, query = url.path, urllib.parse.parse_qs(url.query)
         method, host = request.get_method(), url.netloc
         self.requests.append(request)
-        expected = {'git.134333.xyz': 'token ' + TOKENS['FORGEJO_TOKEN'],
+        expected = {'git.134333.xyz': 'token ' + TOKENS['GITEA_TOKEN'],
                     'api.github.com': 'Bearer ' + TOKENS['GITHUB_TOKEN'],
                     'uploads.github.com': 'Bearer ' + TOKENS['GITHUB_TOKEN'], 'objects.test': None}
         self.assertEqual(request.get_header('Authorization'), expected[host])
@@ -458,6 +439,8 @@ class SyncTests(unittest.TestCase):
                        'upload_url': f'https://uploads.github.com{DST_PATH}/releases/{new_id}/assets{{?name,label}}'}
             self.dst_releases[new_id] = release
             return Response(copy.deepcopy(release), {})
+        if method == 'GET' and re.fullmatch(DST_PATH + '/releases/[0-9]+', path):
+            return Response(copy.deepcopy(self.dst_releases[int(path.rsplit('/', 1)[-1])]), {})
         if '/releases/assets/' in path:
             return Response(self.dst_assets[int(path.rsplit('/', 1)[-1])]['content'], {})
         if path.endswith('/assets'):
@@ -491,6 +474,187 @@ class SyncTests(unittest.TestCase):
 
     def refs(self):
         return set(self.git('--git-dir=' + str(self.target), 'for-each-ref', '--format=%(refname)').splitlines())
+
+    def readable_versions(self):
+        for record in self.releases.values():
+            if record['draft'] or record['prerelease']:
+                continue
+            assets = {asset['name']: asset['id'] for asset in record['assets']}
+            build = json.loads(self.src_assets[assets['build.json']])
+            build['schema'] = 5
+            image = build['image']
+            image['architecture_tags'] = {platform: record['tag_name']+'-'+platform.split('/')[1]
+                                           for platform in image['platforms']}
+            for platform, tag in image['architecture_tags'].items():
+                self.manifests[SOURCE_IMAGE+':'+tag] = self.manifests[SOURCE_IMAGE+'@'+image['platforms'][platform]]
+            raw = json.dumps(build).encode()
+            self.src_assets[assets['build.json']] = raw
+            self.src_assets[assets['release-complete.json']] = json.dumps({
+                'version': build['version'], 'source_sha': build['source_sha'], 'build_sha256': sha256(raw)}).encode()
+
+    def change_build(self, tag, **fields):
+        assets = {asset['name']: asset['id'] for asset in self.releases[tag]['assets']}
+        build = json.loads(self.src_assets[assets['build.json']])
+        build.update(fields)
+        raw = self.src_assets[assets['build.json']] = json.dumps(build).encode()
+        self.src_assets[assets['release-complete.json']] = json.dumps({
+            'version': tag, 'source_sha': build['source_sha'], 'build_sha256': sha256(raw)}).encode()
+
+    def test_only_explicit_legacy_schema_may_omit_architecture_tags(self):
+        tag = '20261108-' + self.first[:8]
+        for schema, reason in ((5, '可读架构标签'), (6, 'schema'), (None, 'schema'), ('4', 'schema')):
+            with self.subTest(schema=schema):
+                self.change_build(tag, schema=schema)
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    self.sync()
+                self.assertEqual((self.refs(), self.http_writes, self.oci_writes), (set(), [], []))
+        self.change_build(tag, schema=4)
+        self.sync()
+        self.assertEqual(len(self.dst_releases), 2)
+
+    def test_readable_source_tags_are_verified_without_architecture_aliases_on_ghcr(self):
+        self.readable_versions()
+        self.sync()
+        self.assertFalse(any(ref.endswith(('-amd64', '-arm64')) for ref in self.oci_writes))
+        self.assertEqual(len(self.oci_writes), 4)
+        self.oci_writes.clear()
+        self.sync()
+        self.assertEqual(self.oci_writes, [])
+
+    def test_missing_or_swapped_source_architecture_tag_stops_before_writes(self):
+        self.readable_versions()
+        tag = '20261108-'+self.first[:8]
+        for arch in ('amd64', 'arm64'):
+            ref = SOURCE_IMAGE+':'+tag+'-'+arch
+            raw = self.manifests.pop(ref)
+            try:
+                with self.subTest(arch=arch), self.assertRaisesRegex(RuntimeError, '读取 OCI 清单失败'):
+                    self.sync()
+                self.assertEqual((self.http_writes, self.oci_writes, self.refs()), ([], [], set()))
+            finally:
+                self.manifests[ref] = raw
+        self.manifests[SOURCE_IMAGE+':'+tag+'-arm64'] = self.manifests[SOURCE_IMAGE+':'+tag+'-amd64']
+        with self.assertRaisesRegex(RuntimeError, '架构标签摘要冲突'):
+            self.sync()
+        self.assertEqual((self.http_writes, self.oci_writes, self.refs()), ([], [], set()))
+
+    def test_anonymous_source_child_tag_denied_stops_before_writes(self):
+        self.readable_versions()
+        def private_tag(args, phase, **kwargs):
+            if kwargs.get('anonymous_home') and args[-1].endswith('-arm64'):
+                result = SimpleNamespace(returncode=2, stdout=b'', stderr=b'unauthorized')
+                with patch('subprocess.run', return_value=result):
+                    return self.original_run(args, phase, **kwargs)
+            return self.run_tool(args, phase, **kwargs)
+        with patch.dict(self.scope, run=private_tag), self.assertRaisesRegex(RuntimeError, 'Gitea 来源版本公开分发验收失败') as failure:
+            self.sync()
+        self.assertIsNotNone(failure.exception.__cause__)
+        self.assertNotIn('Change visibility', str(failure.exception))
+        self.assertEqual((self.http_writes, self.oci_writes, self.refs()), ([], [], set()))
+
+    def test_anonymous_ghcr_denied_keeps_draft_and_rerun_only_fills_gaps(self):
+        def private_child(args, phase, **kwargs):
+            if kwargs.get('anonymous_home') and args[-1].startswith('docker://'+TARGET_IMAGE+'@'):
+                result = SimpleNamespace(returncode=2, stdout=b'', stderr=b'synthetic-secret unauthorized')
+                with patch('subprocess.run', return_value=result):
+                    return self.original_run(args, phase, **kwargs)
+            return self.run_tool(args, phase, **kwargs)
+        with patch.dict(self.scope, run=private_child), self.assertRaisesRegex(RuntimeError, 'GHCR 版本公开分发验收失败') as failure:
+            self.sync()
+        message = str(failure.exception)
+        for expected in ('公开分发待验收', TARGET_IMAGE, 'https://github.com/owner?tab=packages',
+                         '若该包仍为 private', 'Change visibility → Public', '复用已上传原件、只补缺项'):
+            self.assertIn(expected, message)
+        self.assertNotIn('synthetic-secret', message + self.output)
+        self.assertIsNotNone(failure.exception.__cause__)
+        self.assertTrue(all(record['draft'] for record in self.dst_releases.values()))
+        self.assertFalse(any(method == 'PATCH' for method, _ in self.http_writes))
+        self.assertFalse(any(ref.endswith(':latest') for ref in self.oci_writes))
+        assets, copies = set(self.dst_assets), list(self.oci_writes)
+        self.http_writes.clear()
+        self.oci_writes.clear()
+        self.sync()
+        self.assertTrue(assets <= self.dst_assets.keys())
+        self.assertTrue(set(copies).isdisjoint(self.oci_writes))
+        self.assertEqual(len(self.dst_assets), 16)
+        self.assertFalse(any(record['draft'] for record in self.dst_releases.values()))
+
+    def test_anonymous_latest_failure_never_prints_acceptance(self):
+        self.sync()
+        self.oci_writes.clear()
+        for repository, label in ((SOURCE_IMAGE, 'Gitea'), (TARGET_IMAGE, 'GHCR')):
+            def private_latest(args, phase, repository=repository, **kwargs):
+                if kwargs.get('anonymous_home') and args[-1] == 'docker://'+repository+':latest':
+                    result = SimpleNamespace(returncode=2, stdout=b'', stderr=b'synthetic-secret denied')
+                    with patch('subprocess.run', return_value=result):
+                        return self.original_run(args, phase, **kwargs)
+                return self.run_tool(args, phase, **kwargs)
+            with self.subTest(registry=label), patch.dict(self.scope, run=private_latest), \
+                    self.assertRaisesRegex(RuntimeError, label+' latest 公开分发验收失败'):
+                self.sync()
+            self.assertNotIn('两端 OCI latest 已验收', self.output)
+            self.assertEqual(self.oci_writes, [])
+
+    def test_anonymous_failure_preserves_cause_without_leaking_transport_text(self):
+        cause = ValueError('synthetic-secret malformed manifest')
+        verifier = Mock(side_effect=cause)
+        with patch.dict(self.scope, verify_image=verifier), \
+                self.assertRaisesRegex(RuntimeError, 'GHCR 版本公开分发验收失败') as failure:
+            self.scope['verify_public_image'](TARGET_IMAGE+':fixture', {}, phase='GHCR 版本公开分发验收')
+        self.assertIs(failure.exception.__cause__, cause)
+        self.assertNotIn('synthetic-secret', str(failure.exception))
+        self.assertIn('清单摘要', str(failure.exception))
+        self.assertIn('若该包仍为 private', str(failure.exception))
+        directory = Path(verifier.call_args.kwargs['anonymous_home'])
+        self.assertFalse(directory.exists())
+
+    def test_anonymous_runtime_ignores_logged_in_registry_and_home(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as home:
+            result = self.original_run(['sh', '-c', 'printf "%s\\n" "$HOME" "$DOCKER_CONFIG" "$REGISTRY_AUTH_FILE" "$GIT_CONFIG_GLOBAL"'],
+                                       '模拟匿名环境', anonymous_home=home)
+        self.assertEqual(result.stdout.decode().splitlines(), [home, home, home+'/registry.json', '/dev/null'])
+
+    def test_rawmark_release_links_preserve_suffixes_and_unrelated_urls(self):
+        source = 'https://git.134333.xyz/eezd/RawMark'
+        target = 'https://github.com/eezd/RawMark'
+        suffixes = [f'/commit/{self.second}', f'/compare/{self.first}...{self.second}?diff=split#files',
+                    '/releases/download/v1/RawMark_linux.tar.gz?download=1#asset']
+        links = lambda repo: '\n'.join(f'[link]({repo}{suffix})' for suffix in suffixes)
+        other = f'\n{source}-docs/issues https://git.134333.xyz/team/RawMark https://example.org/?to={source}'
+        render = load_controller().github_release_body
+        self.assertEqual(render(links(source) + other, 'v1'), links(target) + other)
+        self.assertEqual(render('init', 'v1'), 'init')
+
+    def test_release_links_use_configured_github_repository_and_rerun_is_read_only(self):
+        source = 'https://git.134333.xyz/nested/team/tool'
+        target = 'https://github.com/publisher/widget'
+        tag = '20261108-' + self.second[:8]
+        notes = (f'[Commit]({source}/commit/{self.second})\n<{source}/compare/a...b>\n'
+                 f'{source}/releases/tag/{tag} [{tag}]({source})\n')
+        other = f'{source}-extra/commit/abc https://github.com/upstream/project {target}'
+        render = self.scope['github_release_body']
+        with patch.dict(self.scope, GITEA_GIT=source + '.git', GITHUB_GIT=target + '.git'):
+            self.assertEqual(render(notes + other, tag), notes.replace(source, target) + other)
+            long = render(notes * 1000, tag)
+            self.assertLessEqual(len(long), 124_000)
+            self.assertIn(f'{target}/commits/{tag}', long)
+            self.assertNotIn(source, long)
+        # The integration fixture uses local bare repositories as its Git endpoints.
+        original = notes.replace(source, str(self.source.with_suffix('')))
+        self.releases[tag]['body'] = original
+        self.sync()
+        entry = next(row for row in self.dst_releases.values() if row['tag_name'] == tag)
+        self.assertEqual(entry['body'], notes.replace(source, str(self.target.with_suffix(''))))
+        self.assertEqual(self.releases[tag]['body'], original)
+        entry['body'] = entry['body'].replace('\n', '\r\n')
+        self.http_writes.clear()
+        self.oci_writes.clear()
+        self.sync()
+        self.assertEqual((self.http_writes, self.oci_writes), ([], []))
+        entry['body'] = self.releases[tag]['body']
+        with self.assertRaisesRegex(RuntimeError, '正文冲突'):
+            self.sync()
+        self.assertEqual((self.http_writes, self.oci_writes), ([], []))
 
     def test_batch_then_no_writes(self):
         self.scope['USE_LFS'] = 'true'
@@ -542,6 +706,28 @@ class SyncTests(unittest.TestCase):
                 self.assertEqual(self.refs(), set())
                 del self.manifests[repository + ':latest']
 
+    def test_dev_only_rejects_either_unknown_latest_and_does_not_create_aliases(self):
+        for sha in (self.first, self.second):
+            self.change_build('20261108-' + sha[:8], source_branch='dev')
+        for repository in (SOURCE_IMAGE, TARGET_IMAGE):
+            with self.subTest(repository=repository):
+                ref = repository + ':latest'
+                self.manifests[ref] = b'unknown'
+                with self.assertRaisesRegex(RuntimeError, 'latest'):
+                    self.sync()
+                self.assertEqual((self.refs(), self.http_writes, self.oci_writes), (set(), [], []))
+                self.assertEqual(self.manifests.pop(ref), b'unknown')
+        self.sync()
+        self.assertEqual(len(self.dst_releases), 2)
+        self.assertFalse(any(ref.endswith(':latest') for ref in self.oci_writes))
+
+    def test_rewritten_main_cannot_hide_completed_records_behind_scope_filter(self):
+        self.scope['BRANCHES'] = ['main']
+        self.git('--git-dir=' + str(self.source), 'update-ref', 'refs/heads/main', self.first)
+        with self.assertRaisesRegex(RuntimeError, '不在当前 main 历史'):
+            self.sync()
+        self.assertEqual((self.refs(), self.http_writes, self.oci_writes), (set(), [], []))
+
     def test_latest_ancestry_conflict_stops_before_writes(self):
         self.git('switch', '-c', 'fork', self.first)
         fork = self.commit('fork')
@@ -564,6 +750,26 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(self.git('--git-dir=' + str(self.target), 'rev-parse', 'main'), self.second)
         self.assertIn('refs/heads/github-only', self.refs())
         self.assertNotIn('refs/heads/dev', self.refs())
+
+    def test_wildcard_still_excludes_orphans_and_reserved_git_tag(self):
+        self.scope['BRANCHES'] = ['*']
+        self.scope['USE_LFS'] = 'true'
+        self.add_version(self.internal, branch='internal')
+        self.git('tag', 'latest', self.first)
+        self.git('push', self.source, '--tags')
+        self.git('--git-dir=' + str(self.source), 'update-ref', '-d', 'refs/heads/internal')
+        self.sync()
+        self.assertIn('refs/tags/legacy-docs', self.refs())
+        for name in ('internal-docs', '20261108-' + self.internal[:8], 'latest'):
+            self.assertNotIn('refs/tags/' + name, self.refs())
+            self.assertFalse(any('refs/tags/' + name in command for command in self.lfs))
+        self.assertEqual(len(self.dst_releases), 2)
+
+    def test_missing_explicit_branch_stops_before_writes(self):
+        self.git('--git-dir=' + str(self.source), 'update-ref', '-d', 'refs/heads/dev')
+        with self.assertRaisesRegex(RuntimeError, '缺少指定分支.*dev'):
+            self.sync()
+        self.assertEqual((self.refs(), self.http_writes, self.oci_writes), (set(), [], []))
 
     def test_retry_recovers_verified_draft(self):
         first_tag = min(tag for tag, release in self.releases.items() if not release['draft'] and not release['prerelease'])
@@ -596,6 +802,101 @@ class SyncTests(unittest.TestCase):
             self.sync()
         self.assertEqual((self.http_writes, self.oci_writes), ([], []))
 
+    def after_preflight(self, change):
+        check = self.scope['check_latest']
+        def mutate(*args):
+            observed = check(*args)
+            change()
+            return observed
+        with patch.dict(self.scope, check_latest=mutate):
+            self.sync()
+
+    def test_concurrent_version_creation_is_not_overwritten(self):
+        ref = TARGET_IMAGE + ':20261108-' + self.first[:8]
+        with self.assertRaisesRegex(RuntimeError, 'OCI 顶层摘要冲突'):
+            self.after_preflight(lambda: self.manifests.update({ref: b'other'}))
+        self.assertEqual(self.manifests[ref], b'other')
+        self.assertNotIn(ref, self.oci_writes)
+        self.assertNotIn('同步完成', self.output)
+        self.assertTrue(any(record['draft'] for record in self.dst_releases.values()))
+
+    def test_same_version_arriving_during_sync_skips_duplicate_copy(self):
+        tag = '20261108-' + self.second[:8]
+        def arrive():
+            raw = self.manifests[SOURCE_IMAGE + ':' + tag]
+            self.manifests[TARGET_IMAGE + ':' + tag] = raw
+            for manifest in json.loads(raw)['manifests']:
+                suffix = '@' + manifest['digest']
+                self.manifests[TARGET_IMAGE + suffix] = self.manifests[SOURCE_IMAGE + suffix]
+        self.after_preflight(arrive)
+        self.assertNotIn(TARGET_IMAGE + ':' + tag, self.oci_writes)
+        self.assertIn('同步完成', self.output)
+
+    def test_either_alias_changed_after_preflight_stops_both_promotions(self):
+        for repository in (SOURCE_IMAGE, TARGET_IMAGE):
+            with self.subTest(repository=repository):
+                ref = repository + ':latest'
+                with self.assertRaisesRegex(RuntimeError, 'latest 已变化'):
+                    self.after_preflight(lambda: self.manifests.update({ref: b'external'}))
+                self.assertEqual(self.manifests.pop(ref), b'external')
+                self.assertFalse(any(key.endswith(':latest') for key in self.oci_writes))
+                self.assertNotIn('同步完成', self.output)
+
+    def test_alias_changed_between_registry_writes_is_preserved(self):
+        ref = TARGET_IMAGE + ':latest'
+        def changed(args, phase, **kwargs):
+            result = self.run_tool(args, phase, **kwargs)
+            if 'copy' in args and args[-1] == 'docker://' + SOURCE_IMAGE + ':latest':
+                self.manifests[ref] = b'external'
+            return result
+        with patch.dict(self.scope, run=changed), self.assertRaisesRegex(RuntimeError, '写入前 latest'):
+            self.sync()
+        self.assertEqual(self.manifests[ref], b'external')
+        self.assertNotIn(ref, self.oci_writes)
+
+    def test_missing_existing_attachment_after_preflight_fails_without_repair_or_success(self):
+        self.sync()
+        self.http_writes.clear()
+        self.oci_writes.clear()
+        with self.assertRaisesRegex(RuntimeError, '附件集合'):
+            self.after_preflight(lambda: self.dst_assets.popitem())
+        self.assertEqual((len(self.dst_assets), self.http_writes, self.oci_writes), (15, [], []))
+        self.assertNotIn('同步完成', self.output)
+
+    def test_changed_release_after_preflight_cannot_be_published(self):
+        self.sync()
+        release = next(iter(self.dst_releases.values()))
+        release['draft'] = True
+        self.http_writes.clear()
+        with self.assertRaisesRegex(RuntimeError, '标题或正文冲突'):
+            self.after_preflight(lambda: release.update(body='external edit'))
+        self.assertEqual(self.http_writes, [])
+        self.assertTrue(release['draft'])
+
+    def test_attachment_loss_before_publish_keeps_draft(self):
+        original = self.scope['verify_public_image']
+        def changed(ref, *args, **kwargs):
+            original(ref, *args, **kwargs)
+            if ref.startswith(TARGET_IMAGE + ':'):
+                self.dst_assets.popitem()
+        with patch.dict(self.scope, verify_public_image=changed), self.assertRaisesRegex(RuntimeError, '附件集合'):
+            self.sync()
+        self.assertTrue(all(record['draft'] for record in self.dst_releases.values()))
+        self.assertFalse(any(method == 'PATCH' for method, _ in self.http_writes))
+
+    def test_final_readback_catches_post_publish_byte_change_before_latest(self):
+        original = self.target_api.json
+        def changed(path, phase, **kwargs):
+            result = original(path, phase, **kwargs)
+            if kwargs.get('method') == 'PATCH':
+                asset = next(a for a in self.dst_assets.values() if a['release_id'] == result['id'])
+                asset['content'] = b'external'
+            return result
+        with patch.object(self.target_api, 'json', side_effect=changed), self.assertRaisesRegex(RuntimeError, '附件内容冲突'):
+            self.sync()
+        self.assertFalse(any(key.endswith(':latest') for key in self.oci_writes))
+        self.assertNotIn('同步完成', self.output)
+
     def test_divergent_branch_and_tag_conflicts_precede_writes(self):
         self.git('-c', 'push.followTags=false', 'push', self.target, 'internal:refs/heads/main')
         with self.assertRaisesRegex(RuntimeError, '分支分叉或 TAG 冲突：refs/heads/main'):
@@ -616,7 +917,7 @@ class SyncTests(unittest.TestCase):
             self.sync()
         self.can_push = True
         self.failure = ('git.134333.xyz', SRC_PATH + '/releases', '2')
-        with self.assertRaisesRegex(RuntimeError, '读取 Forgejo Release失败：HTTP 403') as error:
+        with self.assertRaisesRegex(RuntimeError, '读取 Gitea Release失败：HTTP 403') as error:
             self.sync()
         self.assertNotIn('fixture-', str(error.exception) + self.output)
         self.assertEqual(self.refs(), set())
@@ -644,13 +945,13 @@ class SyncTests(unittest.TestCase):
         release = next(iter(self.releases.values()))
         asset = next(a for a in release['assets'] if a['name'].endswith('.tar.gz'))
         self.src_assets[asset['id']] = b'changed source package'
-        with self.assertRaisesRegex(RuntimeError, 'Forgejo 附件 SHA256 不匹配'):
+        with self.assertRaisesRegex(RuntimeError, 'Gitea 附件 SHA256 不匹配'):
             self.sync()
         self.assertEqual(self.refs(), set())
         self.assertEqual((self.http_writes, self.oci_writes, self.lfs), ([], [], []))
 
     def test_unapproved_release_and_tag_are_not_mirrored(self):
-        self.add_version(self.internal)
+        self.add_version(self.internal, branch='internal')
         tag = '20261108-' + self.internal[:8]
         self.git('push', self.source, 'refs/tags/' + tag)
         self.sync()
@@ -658,6 +959,19 @@ class SyncTests(unittest.TestCase):
         self.assertNotIn('refs/tags/' + tag, self.refs())
         self.assertNotIn(tag, {release['tag_name'] for release in self.dst_releases.values()})
         self.assertEqual(len(self.dst_releases), 2)
+
+    def test_gitea_latest_index_only_does_not_invent_missing_child(self):
+        tag = '20261108-' + self.second[:8]
+        asset = next(a for a in self.releases[tag]['assets'] if a['name'] == 'build.json')
+        image = json.loads(self.src_assets[asset['id']])['image']
+        latest = SimpleNamespace(tag=tag, image=image, target_image=TARGET_IMAGE + ':' + tag)
+        child = SOURCE_IMAGE + '@' + image['platforms']['linux/arm64']
+        del self.manifests[child]
+        with self.assertRaisesRegex(RuntimeError, '读取 OCI 清单失败'):
+            self.scope['promote_latest'](latest, str(self.auth), {SOURCE_IMAGE: None, TARGET_IMAGE: None})
+        self.assertNotIn(child, self.manifests)
+        self.assertEqual(self.oci_writes, [SOURCE_IMAGE + ':latest'])
+        self.assertNotIn(TARGET_IMAGE + ':latest', self.manifests)
 
     def test_registry_inspect_classifies_missing_destination_only(self):
         cases = ((1, b'name unknown', True, True), (2, b'manifest unknown', True, True),
@@ -684,7 +998,7 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(len(self.dst_releases), 2)
 
     def test_git_subcommands_do_not_receive_api_credentials(self):
-        result = self.original_run(['bash', '-c', '[[ ! -v FORGEJO_TOKEN && ! -v GITHUB_TOKEN ]]'], '模拟 Git')
+        result = self.original_run(['bash', '-c', '[[ ! -v GITEA_TOKEN && ! -v GITHUB_TOKEN ]]'], '模拟 Git')
         self.assertEqual(result.returncode, 0)
 
     def test_incomplete_pagination_detected_from_headers(self):
@@ -704,19 +1018,29 @@ class SyncTests(unittest.TestCase):
     def test_launch_from_other_cwd_without_credentials_stops_before_network(self):
         env = {key: value for key, value in os.environ.items() if key not in TOKENS}
         env['HOME'] = str(self.root / 'home')
-        env.update(CONTROL_REF='refs/heads/main', CI_RUN_ID='42', CI_RUN_ATTEMPT='1',
+        env.update(CONTROL_REF='refs/heads/main', CONTROL_SHA='a'*40, CI_RUN_ID='42', CI_RUN_ATTEMPT='1',
                    RUNNER_TEMP=str(self.root), CI_AUTH_DIR=str(self.root / 'rawmark-sync-42-1'))
         result = subprocess.run([sys.executable, '-B', str(self.cli)], cwd=self.project, env=env,
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 1)
-        self.assertIn('FORGEJO_TOKEN', result.stderr)
-        self.assertNotIn('.config/forgejo/token', result.stderr)
+        self.assertIn('GITEA_TOKEN', result.stderr)
+        self.assertNotIn('.config/gitea/token', result.stderr)
         self.assertNotIn('root', result.stderr)
 
 
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
-        self.workflow = render((ASSET.parents[1] / '.forgejo/workflows/sync-github.yml').read_text())
+        self.workflow = (ASSET.parents[1] / '.gitea/workflows/sync-github.yml').read_text()
+
+    def test_all_six_candidate_names_match_sync(self):
+        candidate = {'__file__': str(ASSET.with_name('release-candidate.py'))}
+        exec(compile(Path(candidate['__file__']).read_text(), candidate['__file__'], 'exec'), candidate)
+        version = '20261108-abcdef12'
+        names = {candidate['archive_name'](version, platform) for platform in candidate['PLATFORMS']}
+        self.assertEqual(len(names), 6)
+        self.assertTrue(all(name.startswith('RawMark_') for name in names))
+        self.assertEqual(names, load_controller().package_names(version))
+        self.assertIn('RawMark', self.workflow)
 
     def test_manual_trusted_main_shared_concurrency_and_secret_scope(self):
         sections = dict(re.findall(r'(?ms)^(\w+):\n(.*?)(?=^\S|\Z)', self.workflow))
@@ -724,17 +1048,19 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(sections['concurrency'],
                          '  group: rawmark-delivery\n  cancel-in-progress: false\n\n')
         self.assertEqual(re.findall(r'(?m)^  (\w+):$', sections['jobs']), ['sync'])
-        self.assertIn("    if: ${{ forgejo.ref == 'refs/heads/main' }}\n", self.workflow)
+        self.assertIn("    if: ${{ gitea.ref == 'refs/heads/main' }}\n", self.workflow)
         self.assertIn('    runs-on: docker\n    container:\n      image: node:24-bookworm\n', self.workflow)
         self.assertIn('uses: https://github.com/actions/checkout@11d5960a326750d5838078e36cf38b85af677262',
                       self.workflow)
-        self.assertIn('          ref: ${{ forgejo.sha }}\n          persist-credentials: false\n', self.workflow)
+        self.assertIn('          ref: ${{ gitea.sha }}\n          fetch-depth: 0\n          persist-credentials: false\n', self.workflow)
+        self.assertIn('      CONTROL_SHA: ${{ gitea.sha }}', self.workflow)
+        self.assertIn('test "$(git rev-parse HEAD)" = "$CONTROL_SHA"', self.workflow)
         self.assertIn('python3 git skopeo ca-certificates', self.workflow)
         self.assertIn("['USE_LFS']", self.workflow)
         self.assertIn('if [ "$use_lfs" = true ]', self.workflow)
         self.assertIn('git-lfs', self.workflow)
         mappings = dict(re.findall(r'(?m)^          (\w+): \$\{\{ secrets\.(\w+) \}\}$', self.workflow))
-        self.assertEqual(mappings, {'FORGEJO_TOKEN': 'RELEASE_TOKEN', 'GITHUB_TOKEN': 'MIRROR_TOKEN'})
+        self.assertEqual(mappings, {'GITEA_TOKEN': 'RELEASE_TOKEN', 'GITHUB_TOKEN': 'MIRROR_TOKEN'})
         steps = self.workflow.split('      - name: ')
         self.assertEqual(len(steps), 5)
         sync = steps[3]
@@ -743,14 +1069,14 @@ class WorkflowTests(unittest.TestCase):
         for step in steps[:3] + steps[4:]:
             self.assertNotIn('secrets.', step)
         self.assertIn('        run: python3 scripts/sync-github.py\n', sync)
-        self.assertIn("      CONTROL_REF: ${{ forgejo.ref }}\n"
-                      "      CI_RUN_ID: ${{ forgejo.run_id }}\n"
-                      "      CI_RUN_ATTEMPT: ${{ forgejo.run_attempt }}\n",
+        self.assertIn("      CONTROL_REF: ${{ gitea.ref }}\n"
+                      "      CI_RUN_ID: ${{ gitea.run_id }}\n"
+                      "      CI_RUN_ATTEMPT: ${{ gitea.run_attempt }}\n",
                       self.workflow)
-        # Forgejo Runner forbids runner context in job env; it is available in step env.
+        # Keep runner context in step env; live Gitea Runner semantics need separate verification.
         job_env = self.workflow.split('    env:\n', 1)[1].split('    steps:', 1)[0]
         self.assertNotIn('runner.', job_env)
-        auth_line = '          CI_AUTH_DIR: ${{ runner.temp }}/rawmark-sync-${{ forgejo.run_id }}-${{ forgejo.run_attempt }}\n'
+        auth_line = '          CI_AUTH_DIR: ${{ runner.temp }}/rawmark-sync-${{ gitea.run_id }}-${{ gitea.run_attempt }}\n'
         self.assertIn(auth_line, sync)
         self.assertIn('        env:\n'+auth_line, steps[4])
         self.assertIn('        if: ${{ always() }}\n', steps[4])

@@ -8,7 +8,11 @@ export RAWMARK_BUILD_CHANNEL="$mode"
 export RAWMARK_BUILD_VERSION="$(python3 scripts/release.py version)"
 export CGO_ENABLED=0
 env -u RAWMARK_BUILD_VERSION -u RAWMARK_BUILD_CHANNEL -u RAWMARK_BUILD_SHA python3 -m unittest discover -s scripts/tests -v
-pnpm -C web install --frozen-lockfile --registry=https://registry.npmjs.org
+if [ -n "${RAWMARK_BUILD_SHA:-}" ]; then
+  pnpm -C web install --frozen-lockfile --offline --registry=https://registry.npmjs.org
+else
+  pnpm -C web install --frozen-lockfile --registry=https://registry.npmjs.org
+fi
 pnpm -C web lint:check
 pnpm -C web typecheck
 # Bound concurrent transforms in the Runner without relaxing test deadlines.

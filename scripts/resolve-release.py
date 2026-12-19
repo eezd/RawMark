@@ -27,10 +27,27 @@ def normalize_inputs(inputs):
     require(isinstance(branch, str) and isinstance(requested, str), 'Release inputs must be strings')
     branch, requested = branch.strip(), requested.strip()
     require(branch and not branch.startswith('-'), 'Invalid source branch')
-    valid = subprocess.run(['git', 'check-ref-format', 'refs/heads/'+branch], capture_output=True)
+    valid = git('check-ref-format', 'refs/heads/'+branch)
     require(valid.returncode == 0, 'Invalid source branch')
     require(not requested or SHA.fullmatch(requested), 'Expected optional full source SHA')
     return {'source_branch': branch, 'source_sha': requested}
+
+
+def git(*args):
+    # Use only the trusted checkout's objects. Never pass the Actions Secret to Git.
+    env = {'PATH': os.environ.get('PATH', os.defpath), 'GIT_CONFIG_NOSYSTEM': '1',
+           'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_NO_LAZY_FETCH': '1', 'GIT_TERMINAL_PROMPT': '0'}
+    return subprocess.run(['git', '--no-replace-objects', *args], capture_output=True, env=env)
+
+
+def verify_ancestry(sha, head):
+    if sha == head:
+        return
+    require(git('cat-file', '-t', sha).stdout == b'commit\n',
+            'Source SHA must be a commit in the full control checkout')
+    result = git('merge-base', '--is-ancestor', sha, head)
+    require(result.returncode != 1, 'Source SHA is outside the frozen source branch history')
+    require(result.returncode == 0, 'Cannot verify frozen history against the full control checkout')
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -41,7 +58,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def request(path, token):
     parsed = urllib.parse.urlsplit(API_URL)
     require(parsed.scheme == 'https' and parsed.hostname and not parsed.username and not parsed.password
-            and not parsed.query and not parsed.fragment and '@@' not in API_URL, 'Invalid Forgejo API configuration')
+            and not parsed.query and not parsed.fragment and '@@' not in API_URL, 'Invalid Gitea API configuration')
     opener = urllib.request.build_opener(NoRedirect)
     req = urllib.request.Request(API_URL.rstrip('/')+path, headers={
         'Authorization': 'token '+token, 'Accept': 'application/json', 'User-Agent': 'git-init-actions-resolver'})
@@ -51,25 +68,27 @@ def request(path, token):
     except urllib.error.HTTPError as error:
         code = error.code
         error.close()
-        raise ValueError(f'Forgejo source lookup failed: HTTP {code}') from None
+        raise ValueError(f'Gitea source lookup failed: HTTP {code}') from None
     except (OSError, urllib.error.URLError):
-        raise ValueError('Forgejo source lookup failed: network error') from None
+        raise ValueError('Gitea source lookup failed: network error') from None
 
 
 def resolve():
     require(os.environ.get('CONTROL_REF') == 'refs/heads/main', 'Control workflow must run from main')
     control = os.environ.get('CONTROL_SHA', '')
     run_id = os.environ.get('CI_RUN_ID', '')
-    require(SHA.fullmatch(control) and run_id.isdecimal() and int(run_id) > 0, 'Invalid Actions identity')
+    require(SHA.fullmatch(control) and re.fullmatch('[1-9][0-9]*', run_id)
+            and re.fullmatch('[1-9][0-9]*', os.environ.get('CI_RUN_ATTEMPT', '')), 'Invalid Actions identity')
     inputs = normalize_inputs({'source_branch': os.environ.get('SOURCE_BRANCH', ''),
                                'source_sha': os.environ.get('SOURCE_SHA', '')})
-    token = os.environ.get('FORGEJO_RELEASE_TOKEN')
-    require(token, 'Missing Actions Secret RELEASE_TOKEN / FORGEJO_RELEASE_TOKEN')
+    token = os.environ.get('GITEA_RELEASE_TOKEN')
+    require(token, 'Missing Actions Secret RELEASE_TOKEN / GITEA_RELEASE_TOKEN')
     base = '/repos/'+urllib.parse.quote(OWNER, safe='')+'/'+urllib.parse.quote(REPO, safe='')
     branch = request(base+'/branches/'+urllib.parse.quote(inputs['source_branch'], safe=''), token)
     head = branch['commit']['id']
     require(isinstance(head, str) and SHA.fullmatch(head), 'Invalid source branch HEAD')
     sha = inputs['source_sha'] or head
+    verify_ancestry(sha, head)
     commit = request(base+'/git/commits/'+sha, token)
     date = datetime.datetime.fromisoformat(commit['commit']['committer']['date'].replace('Z', '+00:00'))
     require(date.tzinfo is not None, 'Source commit date requires timezone')
@@ -88,7 +107,7 @@ def main():
         for key, value in (('source_sha', context['source_sha']), ('version', context['version']),
                            ('request_id', context['release_request_id'])):
             stream.write(key+'='+value+'\n')
-    print(json.dumps(context, indent=2), flush=True)
+    print('RAWMARK_RESOLVED', os.environ['CI_RUN_ATTEMPT'], json.dumps(context, sort_keys=True), flush=True)
 
 
 if __name__ == '__main__':

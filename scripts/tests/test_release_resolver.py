@@ -7,9 +7,6 @@ import unittest
 from unittest.mock import patch
 
 source = (Path(__file__).parents[1]/'resolve-release.py').read_text()
-for key, value in {'@@FORGEJO_API_URL@@': 'https://forgejo.test/api/v1',
-                   '@@FORGEJO_OWNER@@': 'owner', '@@REPOSITORY@@': 'project'}.items():
-    source = source.replace(key, value)
 resolver = type(os)('rendered_resolver')
 exec(compile(source, 'resolve-release.py', 'exec'), resolver.__dict__)
 
@@ -20,8 +17,8 @@ class ResolverTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.home = Path(temporary.name)
         self.env = {'HOME': str(self.home), 'SOURCE_BRANCH': 'feature/demo', 'SOURCE_SHA': '',
-                    'CONTROL_REF': 'refs/heads/main', 'CONTROL_SHA': 'c'*40, 'CI_RUN_ID': '123',
-                    'FORGEJO_RELEASE_TOKEN': 'synthetic-secret', 'RELEASE_CONTEXT': str(self.home/'context.json'),
+                    'CONTROL_REF': 'refs/heads/main', 'CONTROL_SHA': 'c'*40, 'CI_RUN_ID': '123', 'CI_RUN_ATTEMPT': '1',
+                    'GITEA_RELEASE_TOKEN': 'synthetic-secret', 'RELEASE_CONTEXT': str(self.home/'context.json'),
                     'GITHUB_OUTPUT': str(self.home/'output')}
         self.addCleanup(patch.stopall)
         patch.dict(os.environ, self.env, clear=True).start()
@@ -48,10 +45,22 @@ class ResolverTests(unittest.TestCase):
 
     def test_explicit_sha_is_fixed_independently_of_current_head(self):
         os.environ['SOURCE_SHA'] = 'd'*40
-        context = resolver.resolve()
+        with patch.object(resolver, 'verify_ancestry') as verify:
+            context = resolver.resolve()
+        verify.assert_called_once_with('d'*40, 'a'*40)
         self.assertEqual(context['source_sha'], 'd'*40)
         self.assertEqual(context['source_branch_head'], 'a'*40)
         self.assertTrue(self.requests.call_args.args[0].endswith('/git/commits/'+'d'*40))
+
+    def test_unknown_or_unrelated_explicit_sha_stops_before_outputs(self):
+        os.environ['SOURCE_SHA'] = 'd'*40
+        for kind, code in ((b'', 128), (b'commit\n', 1), (b'commit\n', 128)):
+            result = resolver.subprocess.CompletedProcess([], code, stdout=kind)
+            with patch.object(resolver, 'git', side_effect=[resolver.subprocess.CompletedProcess([], 0), result, result]), \
+                 self.assertRaises(ValueError):
+                resolver.main()
+            self.assertFalse((self.home/'context.json').exists())
+            self.assertFalse((self.home/'output').exists())
 
     def test_bad_input_or_ci_identity_stops_before_api(self):
         for key, value in [('SOURCE_BRANCH', '-bad'), ('SOURCE_BRANCH', 'main bad'), ('SOURCE_SHA', 'HEAD'),
@@ -63,10 +72,10 @@ class ResolverTests(unittest.TestCase):
                 self.requests.assert_not_called()
 
     def test_missing_secret_never_falls_back_to_home(self):
-        token = self.home/'.config/forgejo/token'
+        token = self.home/'.config/gitea/token'
         token.parent.mkdir(parents=True)
         token.write_text('must-not-read')
-        with patch.dict(os.environ, {'FORGEJO_RELEASE_TOKEN': ''}), patch.object(resolver.Path, 'read_text') as read:
+        with patch.dict(os.environ, {'GITEA_RELEASE_TOKEN': ''}), patch.object(resolver.Path, 'read_text') as read:
             with self.assertRaisesRegex(ValueError, 'RELEASE_TOKEN'):
                 resolver.resolve()
             self.requests.assert_not_called()
@@ -84,7 +93,7 @@ class ResolverTests(unittest.TestCase):
         self.assertNotIn('synthetic-secret', output.getvalue())
 
     def test_missing_branch_lookup_propagates_without_dispatch(self):
-        self.requests.side_effect = ValueError('Forgejo source lookup failed: HTTP 404')
+        self.requests.side_effect = ValueError('Gitea source lookup failed: HTTP 404')
         with self.assertRaisesRegex(ValueError, 'HTTP 404'):
             resolver.resolve()
         self.assertEqual(self.requests.call_count, 1)

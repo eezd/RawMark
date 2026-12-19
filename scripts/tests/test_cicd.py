@@ -123,7 +123,7 @@ class PublicationTests(unittest.TestCase):
         redirected = release.SafeRedirect().redirect_request(request, None, 302, 'Found', {}, 'https://objects.example/asset')
         self.assertFalse(redirected.has_header('Authorization'))
 
-    def test_forgejo_client_requires_a_credential(self):
+    def test_gitea_client_requires_a_credential(self):
         with self.assertRaisesRegex(ValueError, 'Missing credential'):
             release.API('https://git.example/api/v1', '')
 
@@ -155,12 +155,12 @@ class PublicationTests(unittest.TestCase):
         result = Mock(returncode=1, stderr='403 Forbidden', stdout='')
         with patch.object(release.subprocess, 'run', return_value=result):
             with self.assertRaisesRegex(RuntimeError, '403 Forbidden'):
-                release.registry_digest(release.FORGEJO_IMAGE, '0.1.1')
+                release.registry_digest(release.GITEA_IMAGE, '0.1.1')
 
     def test_registry_missing_tag_is_distinct_from_other_failures(self):
         result = Mock(returncode=1, stderr='manifest unknown', stdout='')
         with patch.object(release.subprocess, 'run', return_value=result):
-            self.assertIsNone(release.registry_digest(release.FORGEJO_IMAGE, '0.1.1'))
+            self.assertIsNone(release.registry_digest(release.GITEA_IMAGE, '0.1.1'))
 
 class DevelopmentVersionTests(unittest.TestCase):
     def test_version_uses_utc_commit_date_and_exact_eight_character_hash(self):
